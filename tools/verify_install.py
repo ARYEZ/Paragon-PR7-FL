@@ -98,7 +98,8 @@ def installed():
         check(f.is_file(), f"file {f}", p)
     check(SHORTCUT.is_file(), "Start menu shortcut", p)
     check(value(HKCU, UNINSTALL, "DisplayName") == "Paragon PR7-FL", "Installed apps entry", p)
-    with tempfile.TemporaryDirectory() as d:
+    # Windows can hold the detached VHD a moment longer: leaving it in the runner's temp folder is harmless
+    with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as d:
         d = Path(d)
         out = d / "out.json"
         try:

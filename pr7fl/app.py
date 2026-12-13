@@ -144,7 +144,7 @@ def selftest(out: str) -> int:
 
 def flash_headless(argv: list[str], say=print, needs_rights: bool = True) -> int:
     """--flash IMAGE --to DRIVE ...: a URL or a file; each drive by device or Windows disk number."""
-    from . import drives, flash, source
+    from . import drives, flash, job, source
     image, targets, verify = None, [], "--no-verify" not in argv
     i = 0
     while i < len(argv):
@@ -157,7 +157,7 @@ def flash_headless(argv: list[str], say=print, needs_rights: bool = True) -> int
             i += 1
         i += 1
     if not image or not targets:
-        say("Usage: PR7-FL --flash IMAGE --to DRIVE [--to DRIVE ...] [--no-verify]")
+        say("Usage: PR7-FL --flash IMAGE --to DRIVE [--to DRIVE ...] [--no-verify] [--through-helper]")
         return 2
     known = {d.device: d for d in drives.list_drives()}
     for t in targets:                             # the system drive is never written from here
@@ -176,11 +176,49 @@ def flash_headless(argv: list[str], say=print, needs_rights: bool = True) -> int
             say(f"{p.phase}" + (f" {pct}%" if pct is not None else "") +
                 (f" ({drives.size_text(int(p.speed))}/s)" if p.speed else ""))
     targets_full = [(t, known[t].name if t in known else t, known[t].mounts if t in known else ()) for t in targets]
-    results = flash.flash(src, targets_full, verify, progress=progress)
+    real = any(not os.path.isfile(t) for t in targets)
+    through = "--through-helper" in argv or (real and sys.platform == "win32" and not job.is_admin())
+    if through:          # the window's way: a job file and the helper (with Windows' permission prompt when needed)
+        results = _through_helper(src, targets_full, verify, progress, real, force="--through-helper" in argv)
+        if results is None:
+            say("The helper stopped without a result.")
+            return 1
+    else:
+        results = flash.flash(src, targets_full, verify, progress=progress)
     for r in results:
         state = "done, verified" if r.verified else "done, not verified" if r.ok is None else "FAILED: " + r.error
         say(f"{r.device}: {state}")
     return 0 if all(r.ok is not False for r in results) else 1
+
+
+def _through_helper(src, targets, verify, progress, needs_rights, force=False, wait=0.2):
+    """Flash the way the window does: write the job, start the helper (`force`: through Windows' "run as
+    administrator" even when this process has the rights already, so CI runs the window's real route), and follow its
+    progress file. The results (flash.Result), or None when the helper ended without any."""
+    import time
+    from . import flash, job
+    j = job.write_job(src, targets, verify)
+    watcher = job.Watcher(j["progress"])
+    proc = job.start_helper(j["path"], needs_rights=needs_rights, force=force)
+    results, ended = None, False
+    try:
+        while results is None:
+            for line in watcher.poll():
+                if "progress" in line:
+                    progress(flash.Progress(**line["progress"]))
+                elif "result" in line:
+                    results = [flash.Result(**r) for r in line["result"]]
+                elif "cancelled" in line or "error" in line:
+                    err = line.get("error", "Cancelled")
+                    results = [flash.Result(d, n, False, err) for d, n, _m in targets]
+            if results is None and ended:
+                return None
+            ended = proc.poll() is not None          # one more look at the file after it ends
+            time.sleep(wait)
+        return results
+    finally:
+        import shutil
+        shutil.rmtree(os.path.dirname(j["path"]), ignore_errors=True)
 
 
 def _stdout() -> None:

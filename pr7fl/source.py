@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import bz2
 import gzip
+import io
 import lzma
 import os
 import shutil
@@ -73,27 +74,75 @@ def _varint(data: bytes, i: int) -> tuple[int, int]:
 
 
 def xz_size(f) -> int | None:
-    """The uncompressed size from an .xz file's index (the stream footer says where it is); None if unreadable
-    (several streams, padding)."""
+    """The uncompressed size from an .xz file's indexes, walking its streams from the end (a file can hold several,
+    e.g. parts packed apart and joined, with zero padding between and after them); None if it can't be read."""
     try:
-        f.seek(-12, os.SEEK_END)
-        footer = f.read(12)
-        if footer[10:12] != b"YZ":
-            return None
-        index_size = (struct.unpack("<I", footer[4:8])[0] + 1) * 4
-        f.seek(-12 - index_size, os.SEEK_END)
-        index = f.read(index_size)
-        if index[:1] != b"\x00":
-            return None
-        count, i = _varint(index, 1)
+        end = f.seek(0, os.SEEK_END)
         total = 0
-        for _ in range(count):
-            _unpadded, i = _varint(index, i)
-            size, i = _varint(index, i)
-            total += size
+        while end > 0:
+            f.seek(end - 4)
+            if f.read(4) == b"\0\0\0\0":                  # stream padding (whole 4-byte words of zeros)
+                end -= 4
+                continue
+            if end < 24:
+                return None
+            f.seek(end - 12)
+            footer = f.read(12)
+            if footer[10:12] != b"YZ":
+                return None
+            index_size = (struct.unpack("<I", footer[4:8])[0] + 1) * 4
+            f.seek(end - 12 - index_size)
+            index = f.read(index_size)
+            if index[:1] != b"\x00":
+                return None
+            count, i = _varint(index, 1)
+            blocks = 0
+            for _ in range(count):
+                unpadded, i = _varint(index, i)
+                size, i = _varint(index, i)
+                total += size
+                blocks += (unpadded + 3) // 4 * 4             # each block is padded to a multiple of 4
+            end -= 12 + index_size + blocks + 12              # footer, index, blocks, header: the stream before
+            if end < 0:
+                return None
         return total
     except (OSError, IndexError, struct.error):
         return None
+
+
+class XzReader(io.RawIOBase):
+    """An .xz file read as it's written, every stream in turn, skipping the zero padding the format allows between
+    and after streams (Python's lzma.LZMAFile stops at padding with "Compressed file ended before the end-of-stream
+    marker")."""
+
+    def __init__(self, raw):
+        self.raw, self.dec, self.pending, self.ended = raw, lzma.LZMADecompressor(lzma.FORMAT_XZ), b"", False
+
+    def readable(self) -> bool:
+        return True
+
+    def readinto(self, b) -> int:
+        while True:
+            if self.ended:
+                return 0
+            if self.dec.eof:                                  # a stream ended: padding, then maybe another
+                rest = self.dec.unused_data.lstrip(b"\0")
+                while not rest:
+                    chunk = self.raw.read(65536)
+                    if not chunk:
+                        self.ended = True
+                        return 0
+                    rest = chunk.lstrip(b"\0")
+                self.dec, self.pending = lzma.LZMADecompressor(lzma.FORMAT_XZ), rest
+            if self.dec.needs_input and not self.pending:
+                self.pending = self.raw.read(65536)
+                if not self.pending:
+                    raise SourceError("The .xz file ends too early: it's incomplete or damaged.")
+            out = self.dec.decompress(self.pending, len(b))
+            self.pending = b""
+            if out:
+                b[:len(out)] = out
+                return len(out)
 
 
 def gz_size(f, compressed: int) -> int | None:
@@ -234,7 +283,7 @@ def _decompress(raw, kind: str):
     if kind == "gz":
         return gzip.GzipFile(fileobj=raw)
     if kind == "xz":
-        return lzma.LZMAFile(raw)
+        return io.BufferedReader(XzReader(raw), 1024 * 1024)
     if kind == "bz2":
         return bz2.BZ2File(raw)
     return raw

@@ -108,10 +108,13 @@ class HelperRefused(OSError):
     """The administrator prompt was declined."""
 
 
-def start_helper(job_path: str, needs_rights: bool = True):
+def start_helper(job_path: str, needs_rights: bool = True, force: bool = False):
     """Start the helper; with `needs_rights` and not already allowed, through Windows' UAC prompt (or pkexec).
+    `force` (Windows): through "run as administrator" even when allowed already (CI tests the window's route).
     Returns something with poll() -> exit code or None while running."""
     cmd = helper_command(job_path)
+    if force and needs_rights and sys.platform == "win32":
+        return _runas(cmd)
     if not needs_rights or is_admin():
         return subprocess.Popen(cmd, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
     if sys.platform == "win32":

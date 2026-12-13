@@ -355,3 +355,40 @@ def test_the_helper_as_its_own_process(tmp_path, img):
     assert proc.poll() == 0
     assert job.Watcher(j["progress"]).poll()[-1]["result"][0]["ok"] is True
     assert open(a, "rb").read(len(data)) == data
+
+
+def test_xz_with_several_streams_and_padding(tmp_path, img):
+    """xz files can hold several streams (parts packed apart and joined) with zero padding between and after them:
+    the size counts every stream, and writing goes through them all (Python's LZMAFile stops at padding)."""
+    _p, data = img
+    third = len(data) // 3
+    packed_ = (lzma.compress(data[:third], preset=0) + bytes(8) + lzma.compress(data[third:2 * third], preset=0)
+               + lzma.compress(data[2 * third:], preset=0, check=lzma.CHECK_SHA256) + bytes(4))
+    p = tmp_path / "joined.img.xz"
+    p.write_bytes(packed_)
+    src = source.inspect(str(p))
+    assert src.size == len(data)
+    t = tmp_path / "drive"
+    t.write_bytes(bytes(len(data) + MB))
+    r = flash.flash(src, [(str(t), "stick", ())], True)
+    assert r[0].ok and t.read_bytes()[:len(data)] == data
+    p.write_bytes(packed_[:-200])                         # cut short: a clear error, not a hang
+    t2 = tmp_path / "drive2"
+    t2.write_bytes(bytes(len(data) + MB))
+    with pytest.raises(source.SourceError, match="ends too early"):   # the helper reports it; the window shows it
+        flash.flash(source.inspect(str(p)), [(str(t2), "stick", ())], True)
+
+
+def test_headless_flash_through_the_helper(tmp_path, img, monkeypatch):
+    """--flash --through-helper writes the way the window does: a job file, the helper as its own process, its
+    progress file read back (CI runs this on Windows through "run as administrator" to a virtual disk)."""
+    from pr7fl import app
+    p, data = img
+    t = tmp_path / "drive"
+    t.write_bytes(bytes(len(data) + MB))
+    monkeypatch.chdir(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+    said = []
+    code = app.flash_headless(["--flash", str(p), "--to", str(t), "--through-helper"], say=said.append)
+    assert code == 0, said
+    assert any(s.startswith("flashing") for s in said) and f"{t}: done, verified" in said
+    assert t.read_bytes()[:len(data)] == data

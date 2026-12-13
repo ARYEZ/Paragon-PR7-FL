@@ -8,6 +8,7 @@ followed by a 512-byte footer). GitHub's runners run as administrator, so the ex
 `uninstalled`: all of it gone."""
 import gzip
 import json
+import lzma
 import os
 import subprocess
 import sys
@@ -57,39 +58,58 @@ def image_bytes() -> bytes:
     return bytes(data)
 
 
-def real_flash(d: Path, p: list):
-    vhd = d / "pr7fl-test.vhd"
-    data = image_bytes()
-    img = d / "image.img.gz"
-    with gzip.open(img, "wb") as f:
-        f.write(data)
-    diskpart(f'create vdisk file="{vhd}" maximum=64 type=fixed\nselect vdisk file="{vhd}"\nattach vdisk\n', d)
+def attached(vhd: Path, d: Path) -> str:
+    diskpart(f'select vdisk file="{vhd}"\nattach vdisk\n', d)
+    return subprocess.run(
+        ["powershell", "-NoProfile", "-Command", f"(Get-DiskImage -ImagePath '{vhd}' | Get-Disk).Number"],
+        capture_output=True, text=True, timeout=120).stdout.strip()
+
+
+def flash_vhd(vhd: Path, d: Path, image: Path, data: bytes, how: str, extra: list, p: list, first=False):
+    """Attach the virtual disk, flash `image` to it with PR7-FL.exe --flash, detach it, compare its bytes."""
+    number = attached(vhd, d)
+    check(number.isdigit(), f"the virtual disk is attached (disk {number})", p)
+    if not number.isdigit():
+        return
     try:
-        number = subprocess.run(
-            ["powershell", "-NoProfile", "-Command", f"(Get-DiskImage -ImagePath '{vhd}' | Get-Disk).Number"],
-            capture_output=True, text=True, timeout=120).stdout.strip()
-        check(number.isdigit(), f"the virtual disk is attached (disk {number})", p)
-        if not number.isdigit():
-            return
-        out = d / "drives.json"
-        subprocess.run([str(EXE), "--list-drives", str(out)], timeout=300, check=False)
-        rows = json.loads(out.read_text(encoding="utf-8")) if out.exists() else []
-        mine = [r for r in rows if r.get("number") == int(number)]
-        check(bool(mine) and not mine[0].get("system") and mine[0].get("size") == 64 * 1024 * 1024,
-              f"--list-drives lists it, 64 MB, not a system disk ({mine[:1]})", p)
-        check(any(r.get("system") for r in rows), "--list-drives marks the runner's system disk", p)
-        r = subprocess.run([str(EXE), "--flash", str(img), "--to", number],
+        if first:
+            out = d / "drives.json"
+            subprocess.run([str(EXE), "--list-drives", str(out)], timeout=300, check=False)
+            rows = json.loads(out.read_text(encoding="utf-8")) if out.exists() else []
+            mine = [r for r in rows if r.get("number") == int(number)]
+            check(bool(mine) and not mine[0].get("system") and mine[0].get("size") == 64 * 1024 * 1024,
+                  f"--list-drives lists it, 64 MB, not a system disk ({mine[:1]})", p)
+            check(any(r.get("system") for r in rows), "--list-drives marks the runner's system disk", p)
+        r = subprocess.run([str(EXE), "--flash", str(image), "--to", number, *extra],
                            capture_output=True, text=True, timeout=600)
         print(r.stdout.strip(), r.stderr.strip())
         check(r.returncode == 0 and "done, verified" in r.stdout,
-              f"--flash writes and verifies disk {number} (exit {r.returncode})", p)
-        r = subprocess.run([str(EXE), "--flash", str(img), "--to", "0"], capture_output=True, text=True, timeout=120)
-        check(r.returncode == 2 and "running system" in r.stdout, "--flash refuses the system disk", p)
+              f"{how}: --flash writes and verifies disk {number} (exit {r.returncode})", p)
     finally:
         diskpart(f'select vdisk file="{vhd}"\ndetach vdisk\n', d)
     with open(vhd, "rb") as f:
         written = f.read(len(data))
-    check(written == data, "the virtual disk holds the image, byte for byte", p)
+    check(written == data, f"{how}: the virtual disk holds the image, byte for byte", p)
+
+
+def real_flash(d: Path, p: list):
+    vhd = d / "pr7fl-test.vhd"
+    diskpart(f'create vdisk file="{vhd}" maximum=64 type=fixed\n', d)
+    data = image_bytes()
+    img = d / "image.img.gz"
+    with gzip.open(img, "wb") as f:
+        f.write(data)
+    flash_vhd(vhd, d, img, data, "in-process, .img.gz", [], p, first=True)
+    # The window's route: the job file, the helper started through "run as administrator" (no prompt on GitHub's
+    # runners), its progress file read back; from an .img.xz of three streams with zero padding, as joined parts are
+    data = image_bytes()
+    third = len(data) // 3
+    img = d / "image.img.xz"
+    img.write_bytes(lzma.compress(data[:third]) + bytes(8) + lzma.compress(data[third:2 * third])
+                    + lzma.compress(data[2 * third:]) + bytes(4))
+    flash_vhd(vhd, d, img, data, "through the helper, .img.xz", ["--through-helper"], p)
+    r = subprocess.run([str(EXE), "--flash", str(img), "--to", "0"], capture_output=True, text=True, timeout=120)
+    check(r.returncode == 2 and "running system" in r.stdout, "--flash refuses the system disk", p)
 
 
 def installed():

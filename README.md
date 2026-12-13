@@ -49,8 +49,8 @@ Ctrl+Enter flash
 
     PR7-FL.exe IMAGE                         open with this image chosen
     PR7-FL.exe --flash IMAGE --to 3 [--to 4] [--no-verify]
-                                             write without the window (as administrator); a disk number or a device;
-                                             the system drive is refused
+                                             write without the window; a disk number or a device; without
+                                             administrator rights Windows asks for them; the system drive is refused
     PR7-FL.exe --list-drives OUT.json        the drives PR7-FL sees
     PR7-FL.exe --version
 

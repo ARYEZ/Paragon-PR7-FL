@@ -235,13 +235,20 @@ def test_hand_over_shows_the_image(setup, qapp):
     from pr7fl import app
     w, found, tmp = setup
     make_image(tmp / "os.img")
+    import subprocess
+    import sys
     server = app.listen(w)
     assert server is not None
-    assert app.hand_over(str(tmp / "os.img"))
-    end = time.monotonic() + 5
-    while w.src is None and time.monotonic() < end:
+    # The second start is its own process, as when Explorer starts PR7-FL again (PR7-R's lesson): in one thread the
+    # window can't read while hand_over waits, and on Windows a named pipe needs both ends running.
+    code = ("import sys; sys.path.insert(0, sys.argv[1]); from PySide6.QtCore import QCoreApplication; "
+            "a = QCoreApplication([]); from pr7fl import app; sys.exit(0 if app.hand_over(sys.argv[2]) else 1)")
+    proc = subprocess.Popen([sys.executable, "-c", code, ROOT, str(tmp / "os.img")])
+    end = time.monotonic() + 20
+    while (w.src is None or proc.poll() is None) and time.monotonic() < end:
         qapp.processEvents()
         time.sleep(0.01)
+    assert proc.wait(5) == 0
     assert w.src is not None and w.src.name == "os.img"
     server.close()
 
